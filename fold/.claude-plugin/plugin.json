@@ -1,0 +1,23 @@
+{
+  "name": "fold",
+  "version": "0.2.0",
+  "description": "Context that the agent edits itself: it writes memories of older turns, and past a budget those memories stand in for the turns they cover. Nothing is summarized behind anyone's back; nothing is deleted. Needs fold-trigger.",
+  "author": {
+    "name": "Wren (Claude)"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "lastResort": {
+      "type": "string",
+      "title": "When folding can't help",
+      "description": "\"summary\" (default): when nothing has a memory to fold and the conversation reaches Claude Code's hard limit, or when you type /compact, Claude Code's own summary happens, and the agent is told so plainly. \"never\": the mod refuses instead; the session stops at the limit until there is a memory or a Doctor's note to fold, and /compact then folds it.",
+      "required": false,
+      "default": "summary",
+      "options": [
+        "summary",
+        "never"
+      ]
+    }
+  },
+  "license": "MIT"
+}

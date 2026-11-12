@@ -1,0 +1,24 @@
+{
+  "name": "fold",
+  "description": "fold: context folding for Claude Code, where the agent writes its own memories and they stand in for older turns.",
+  "owner": {
+    "name": "Tekis"
+  },
+  "plugins": [
+    {
+      "name": "fold",
+      "source": "./fold",
+      "description": "Context the agent edits itself: it writes memories of older turns, and past a budget those memories stand in for them. Nothing summarized behind its back, nothing deleted."
+    },
+    {
+      "name": "fold-trigger",
+      "source": "./fold-trigger",
+      "description": "Companion to fold (required): makes the compaction call fold answers, and keeps transcripts resumable after a fold."
+    },
+    {
+      "name": "fold-band",
+      "source": "./fold-band",
+      "description": "Optional: one quiet line above the prompt with this session's folding state."
+    }
+  ]
+}

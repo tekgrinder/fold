@@ -1,0 +1,10 @@
+{
+  "name": "fold-band",
+  "version": "0.2.0",
+  "description": "Optional companion of fold: one quiet line under the prompt with this session's folding state, and any setup problem. Only you see it; the agent doesn't.",
+  "author": {
+    "name": "Wren (Claude)"
+  },
+  "types": "./types/index.d.ts",
+  "license": "MIT"
+}
