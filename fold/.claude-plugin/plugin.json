@@ -1,6 +1,6 @@
 {
   "name": "fold",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Context that the agent edits itself: it writes memories of older turns, and past a budget those memories stand in for the turns they cover. Nothing is summarized behind anyone's back; nothing is deleted. Needs fold-trigger.",
   "author": {
     "name": "Wren (Claude)"

@@ -149,6 +149,30 @@ async function dirOf($: any): Promise<string> {
   if (!home.startsWith('/')) throw new Error('HOME is not set; folding stays off')
   return `${home}/.local/state/claude-code-fold/${await $.session.id()}`
 }
+/** Moving from fold's pre-release name (fold-native, state in ~/.local/state/claude-fold-native):
+ *  the first time a session starts here with no state of its own, its earlier state is copied in
+ *  (memories, pins, notes, archives, turn texts, the session tag that its fold markers carry).
+ *  The earlier folder is left as it was. Nothing happens for sessions that never had it. */
+async function importEarlier($: any): Promise<void> {
+  const home = (await $.env.get('HOME')) ?? ''
+  if (!home.startsWith('/')) return
+  const sid = await $.session.id()
+  const from = `${home}/.local/state/claude-fold-native/${sid}`, to = `${home}/.local/state/claude-code-fold/${sid}`
+  if ((await $.fs.exists(`${to}/tag`)) || !(await $.fs.exists(`${from}/tag`))) return
+  let files = 0
+  const copy = async (rel: string) => {
+    for (const ent of await $.fs.list(`${from}${rel}`)) {
+      const r = `${rel}/${ent.name}`
+      if (ent.kind === 'dir') { if (r !== '/log.d') await copy(r) }         // the earlier audit log stays where it is
+      else if (ent.kind === 'file' && !['/compact-request', '/trigger', '/setup.json', '/relink-last', '/calib.json'].includes(r)) {
+        if (!(await $.fs.exists(`${to}${r}`))) { await $.fs.write(`${to}${r}`, await $.fs.read(`${from}${r}`)); files++ }
+      }
+    }
+  }
+  await copy('')
+  if (await $.fs.exists(`${home}/.local/state/claude-fold-native/optout/${sid}`)) await $.fs.write(`${home}/.local/state/claude-code-fold/optout/${sid}`, '')
+  await log($, { event: 'imported', from, files })
+}
 let seq = 0
 /** Each event is its own file under agent.d/ (name: time, sequence, random): concurrent
  *  writers never touch each other's data and a failed read can never truncate anything. */
@@ -970,6 +994,7 @@ export const register: Register = (on, options) => {
   lastResort = options?.lastResort === 'never' ? 'never' : 'summary'
   on('session.start', async ($, e, next) => {
     const r = await next(e)
+    try { await importEarlier($) } catch (err: any) { await log($, { event: 'import-error', error: String(err?.message ?? err).slice(0, 300) }) }
     const b = Number(await $.env.get('FOLD_BUDGET'))
     budgetOverride = Number.isFinite(b) && b >= 20_000 ? b : null
     const em = Number(await $.env.get('FOLD_EMERGENCY'))
