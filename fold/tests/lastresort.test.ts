@@ -49,7 +49,7 @@ test('/compact under never refuses', { options: { lastResort: 'never' } }, async
 test('with a memory to fold, the hard limit folds it instead of summarizing', async ($, on) => {
   const st = kit(on, { tokens: 170_000, messages: big() })
   const w: any = await $.tool.call({ tool: T('remember'), from_turn: 1, to_turn: 3, text: 'I remember turns one to three, in my own words.' } as any)
-  expect(String(w.result)).toContain('saved')
+  expect(String(w.result)).toMatch(/^Memory of .* saved/)
   const r: any = await compactWith($, st, 'auto')
   expect(r.skip).toBeUndefined()
   expect(st.summarized).toBe(0)
@@ -73,7 +73,7 @@ test('after a summary, numbering starts over: old memories and pins no longer ap
   const s: any = await $.tool.call({ tool: T('fold_status') } as any)
   expect(String(s.result)).not.toMatch(/^\s+[mp] ⟨#/m)                // no memory or pin marks carried over
   const w: any = await $.tool.call({ tool: T('remember'), from_turn: 2, to_turn: 4, text: 'A memory of the new turns two to four.' } as any)
-  expect(String(w.result)).toContain('saved')                       // not "overlaps your memory ⟨#1⟩–⟨#3⟩"
+  expect(String(w.result)).toMatch(/^Memory of .* saved/)                       // not "overlaps your memory ⟨#1⟩–⟨#3⟩"
 })
 
 test('a view too long to fold: below the limit a skip, never a summary', async ($, on) => {
@@ -96,7 +96,7 @@ test('a summary that never becomes the conversation changes nothing', async ($, 
   const next: any = await $.tool.call({ tool: 'Read', file_path: '/x' } as any)
   expect((next.context ?? []).join('\n')).not.toContain('Claude Code summarized')
   const w: any = await $.tool.call({ tool: T('remember'), from_turn: 1, to_turn: 2, text: 'Still the same conversation, so this memory applies.' } as any)
-  expect(String(w.result)).toContain('saved')
+  expect(String(w.result)).toMatch(/^Memory of .* saved/)
 })
 test('with only a pinned memory at the hard limit, the memory folds rather than a summary', async ($, on) => {
   const st = kit(on, { tokens: 170_000, messages: big() })

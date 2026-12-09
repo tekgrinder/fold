@@ -65,7 +65,7 @@ const span = (a: number, b: number) => a === b ? `⟨#${a}⟩` : `⟨#${a}⟩–
 
 // ── segmentation ──────────────────────────────────────────────────────────────
 
-type Turn = { n: number; start: number; end: number; key: string; tokens: number; folded?: [number, number]; doctorFold?: boolean; calls?: string; callsV1?: string }
+type Turn = { n: number; start: number; end: number; key: string; tokens: number; folded?: [number, number]; doctorFold?: boolean; calls?: string; callsV1?: string; prompt?: number; lead?: string }
 
 /** Turns over the conversation. A turn starts at a user message with its own words and
  *  no tool results. A fold marker (built by this mod) stands for the turns it covers, so
@@ -118,7 +118,7 @@ async function view($: any): Promise<readonly SessionMessage[]> {
   return v
 }
 
-function segment(msgs: readonly SessionMessage[], tag: string): Turn[] {
+export function segment(msgs: readonly SessionMessage[], tag: string): Turn[] {
   if (msgs.length >= CAP) { throw new Error(`conversation view has ${msgs.length} entries (cap ${CAP}); it may be truncated, so folding stays off`) }
   const starts: number[] = []
   msgs.forEach((m, i) => {
@@ -126,23 +126,31 @@ function segment(msgs: readonly SessionMessage[], tag: string): Turn[] {
   })
   const turns: Turn[] = []
   let next = 0
-  starts.forEach((start, k) => {
+  starts.forEach((s0, k) => {
+    // rows before the first prompt (slash commands, a /goal run driven by hidden Stop-hook rows, a
+    // long autonomous opening) belong to ⟨#0⟩: otherwise they'd sit outside every turn, unfoldable
+    const start = k === 0 ? 0 : s0
     const end = (k + 1 < starts.length ? starts[k + 1] : msgs.length) - 1
     let tokens = 0
     for (let i = start; i <= end; i++) tokens += est(msgs[i])
-    const mk = own(msgs[start].text).match(MARKER)
+    const mk = own(msgs[s0].text).match(MARKER)
     if (mk && mk[3] === tag && Number(mk[1]) === next) {
       const a = Number(mk[1]), b = Number(mk[2] ?? mk[1])
-      turns.push({ n: a, start, end, key: '', tokens, folded: [a, b], doctorFold: own(msgs[start].text).includes('These turns were folded by a Doctor') })
+      turns.push({ n: a, start, end, key: '', tokens, folded: [a, b], doctorFold: own(msgs[s0].text).includes('These turns were folded by a Doctor') })
       next = b + 1
     } else {
       // calls: the turn's tool-call ids (unique per call, stable across views): part of a span's fingerprint
       // distinct ids, in first-seen order: the engine may list one call on several rows, and how many
       // varies between a live view and a resumed one (2026-12-09 drill), so repeats never count
-      const ids = msgs.slice(start, end + 1).flatMap(m => (m.toolUses ?? []).map(t => t.tool_use_id))
+      // (from the prompt on: what came before it in ⟨#0⟩ doesn't change a memory's fingerprint)
+      const ids = msgs.slice(s0, end + 1).flatMap(m => (m.toolUses ?? []).map(t => t.tool_use_id))
       const calls = [...new Set(ids)].sort().join(',')
       const callsV1 = ids.join(',')                                    // 0.2.x fingerprints (repeats counted)
-      turns.push({ n: next, start, end, key: hash(own(msgs[start].text)), tokens, calls, callsV1 })
+      // ⟨#0⟩ only: the distinct tool calls of rows before its prompt (a /goal run), so a memory of a
+      // short prompt never stands in for a long opening it didn't describe. Only when something ran
+      // there (an assistant row): a /model or /rename row ahead of the prompt changes nothing
+      const lead = start < s0 && msgs.slice(start, s0).some(m => m.role === 'assistant') ? [...new Set(msgs.slice(start, s0).flatMap(m => (m.toolUses ?? []).map(t => t.tool_use_id)))].sort().join(',') : undefined
+      turns.push({ n: next, start, end, key: hash(own(msgs[s0].text)), tokens, calls, callsV1, prompt: s0, lead })
       next++
     }
   })
@@ -151,18 +159,26 @@ function segment(msgs: readonly SessionMessage[], tag: string): Turn[] {
 
 // ── state io ──────────────────────────────────────────────────────────────────
 
-type Mem = { from: number; to: number; text: string; fromKey?: string; toKey?: string; spanKey?: string; spanKeyV1?: string; writtenAtTurn?: number; author: string; ts?: string; replaces?: boolean }
+type Mem = { from: number; to: number; text: string; fromKey?: string; toKey?: string; spanKey?: string; spanKeyV2?: string; spanKeyV1?: string; writtenAtTurn?: number; author: string; ts?: string; replaces?: boolean }
 /** A span's fingerprint: every turn's opening words and tool calls, so a memory never stands in
  *  for different turns that happen to begin and end the same way (a rewind, a re-sent prompt). */
-function spanKeyOf(turns: Turn[], a: number, b: number, v1 = false): string {
-  return hash(turns.filter(t => !t.folded && t.n >= a && t.n <= b).map(t => `${t.n}:${t.key}:${(v1 ? t.callsV1 : t.calls) ?? ''}`).join('|'))
+export function spanKeyOf(turns: Turn[], a: number, b: number, v: 1 | 2 | 3 = 3): string {
+  return hash(turns.filter(t => !t.folded && t.n >= a && t.n <= b)
+    .map(t => `${t.n}:${t.key}:${(v === 1 ? t.callsV1 : t.calls) ?? ''}` + (v === 3 && t.lead !== undefined ? `:lead=${t.lead}` : '')).join('|'))
 }
 /** A memory's fingerprint still matches its turns. 0.2.x memories (spanKeyV1) are checked the way
  *  they were written; if the view lists calls differently now, they read as stale and the agent
  *  is asked again — never folded over turns that may have changed. */
 function spanFits(turns: Turn[], m: Mem): boolean {
-  if (m.spanKey) return m.spanKey === spanKeyOf(turns, m.from, m.to)
-  if (m.spanKeyV1) return m.spanKeyV1 === spanKeyOf(turns, m.from, m.to, true)
+  if (m.spanKey) return m.spanKey === spanKeyOf(turns, m.from, m.to, 3)
+  if (m.spanKeyV2) {
+    // written by 0.3.0, before rows ahead of the first prompt joined ⟨#0⟩: if ⟨#0⟩ has such rows
+    // now, that memory never described them, so it doesn't apply
+    const t0 = turns.find(t => t.n === 0 && !t.folded)
+    if (m.from === 0 && t0 && t0.lead !== undefined) return false
+    return m.spanKeyV2 === spanKeyOf(turns, m.from, m.to, 2)
+  }
+  if (m.spanKeyV1) return m.spanKeyV1 === spanKeyOf(turns, m.from, m.to, 1)
   return true
 }
 type Notice = { ts: string; text: string; by?: string }
@@ -252,6 +268,47 @@ async function archPath($: any, a: number, b: number, forWrite = false): Promise
   const legacy = `${dir}/archive/${a}-${b}.json`
   return (await $.fs.exists(legacy)) ? legacy : p
 }
+/** An archive is one file under the fs write cap (4 MiB), or, for a span too large for one (a
+ *  long /goal run is a single turn, so it can't be split into smaller spans), a head file naming
+ *  its parts. Every file is read back and compared before anything folds (S2). */
+const ARCH_MAX = 3_500_000
+const bytes = (x: string) => new TextEncoder().encode(x).length
+async function writeArchive($: any, path: string, body: string): Promise<string | null> {
+  const verify = async (p: string, b: string) => { await $.fs.write(p, b); return (await $.fs.read(p)) === b }
+  if (bytes(body) <= ARCH_MAX) return (await verify(path, body)) ? null : 'archive did not read back identically'
+  const { messages, ...head } = JSON.parse(body)
+  const parts: any[][] = [[]]
+  let size = 0
+  for (const m of messages) {
+    const n = bytes(JSON.stringify(m)) + 1
+    if (n > ARCH_MAX - 100) return 'one message in it is too large to archive'
+    if (size + n > ARCH_MAX - 100 && parts.at(-1)!.length) { parts.push([]); size = 0 }
+    parts.at(-1)!.push(m); size += n
+  }
+  // a generation per write: an interrupted rewrite can never mix parts from two writes
+  const gen = hash(body)                                     // same body, same files: a rewrite leaves no orphans
+  const base = path.replace(/\.json$/, '')
+  for (let i = 0; i < parts.length; i++)
+    if (!(await verify(`${base}.${gen}.part${i}.json`, JSON.stringify({ part: i, gen, messages: parts[i] })))) return `archive part ${i} did not read back identically`
+  if (!(await verify(path, JSON.stringify({ ...head, parts: parts.length, gen, count: messages.length })))) return 'archive did not read back identically'
+  const back = await readArchive($, path)                    // and whole, through the reader that recall uses
+  return back && JSON.stringify(back.messages) === JSON.stringify(messages) ? null : 'archive did not reassemble identically'
+}
+/** null when the archive (or any of its parts) is missing or doesn't assemble whole */
+async function readArchive($: any, path: string): Promise<any | null> {
+  try {
+    const arch = JSON.parse(await $.fs.read(path))
+    if (!arch.parts) return Array.isArray(arch.messages) ? arch : null
+    const base = path.replace(/\.json$/, ''), messages: any[] = []
+    for (let i = 0; i < arch.parts; i++) {
+      const p = JSON.parse(await $.fs.read(arch.gen ? `${base}.${arch.gen}.part${i}.json` : `${base}.part${i}.json`))
+      if (p.part !== i || (arch.gen && p.gen !== arch.gen) || !Array.isArray(p.messages)) return null
+      messages.push(...p.messages)
+    }
+    if (typeof arch.count === 'number' && messages.length !== arch.count) return null
+    return { ...arch, messages }
+  } catch { return null }
+}
 async function readAgent($: any): Promise<Agent> {
   const ag: Agent = { mems: [], pins: new Set(), deferUntil: -1, corrupt: [], refused: new Set(), quarantine: new Map(), notices: [] }
   const delivered = new Set<string>()
@@ -265,7 +322,7 @@ async function readAgent($: any): Promise<Agent> {
     }
     else if (e.type === 'remember') {
       ag.mems = ag.mems.filter(m => !(m.from === e.from && m.to === e.to))
-      ag.mems.push({ from: e.from, to: e.to, text: String(e.text ?? ''), fromKey: e.fromKey, toKey: e.toKey, spanKey: e.spanKey2, spanKeyV1: e.spanKey2 ? undefined : e.spanKey, writtenAtTurn: e.writtenAtTurn, author: 'self', replaces: e.replaces === true })
+      ag.mems.push({ from: e.from, to: e.to, text: String(e.text ?? ''), fromKey: e.fromKey, toKey: e.toKey, spanKey: e.spanKey3, spanKeyV2: e.spanKey3 ? undefined : e.spanKey2, spanKeyV1: e.spanKey3 || e.spanKey2 ? undefined : e.spanKey, writtenAtTurn: e.writtenAtTurn, author: 'self', replaces: e.replaces === true })
     } else if (e.type === 'pin') for (const t of e.turns ?? []) ag.pins.add(t)
     else if (e.type === 'unpin') for (const t of e.turns ?? []) ag.pins.delete(t)
     else if (e.type === 'defer') ag.deferUntil = Math.max(ag.deferUntil, Number(e.untilTurn ?? -1))
@@ -427,7 +484,8 @@ async function buildFold($: any, msgs: readonly SessionMessage[], spans: [number
       const T = turns.find(t => t.doctorFold && t.folded && t.folded[0] === m.from && t.folded[1] === m.to)!
       const apath = await archPath($, m.from, m.to)
       if (!(await $.fs.exists(apath))) return { skip: `fold: no archive for Doctor-folded ${span(m.from, m.to)}; not replacing its note` }
-      const arch = JSON.parse(await $.fs.read(apath))
+      const arch = await readArchive($, apath)
+      if (!arch) return { skip: `fold: the archive of Doctor-folded ${span(m.from, m.to)} is incomplete; not replacing its note` }
       const tok = (arch.messages ?? []).reduce((s: number, x: any) => s + est(x), 0)
       const q2 = ag.quarantine.has(`${m.from}-${m.to}`)
       const how2 = q2 ? `Quarantined by a Doctor: recall(${m.from}, ${m.to}) returns a summary only.` : `Use recall(${m.from}, ${m.to}) to read them.`
@@ -446,9 +504,8 @@ async function buildFold($: any, msgs: readonly SessionMessage[], spans: [number
     const body = JSON.stringify({ from: m.from, to: m.to, keys: [m.fromKey, m.toKey], messages: slice.map(x => ({ role: x.role, text: x.text,
       toolUses: (x.toolUses ?? []).map(u => ({ tool_use_id: u.tool_use_id, tool: u.tool, input: u.input, text: resulted.has(u.tool_use_id) ? undefined : u.text, isError: u.isError })),
       toolResults: (x.toolResults ?? []).map((r: any) => ({ tool_use_id: r.tool_use_id, text: r.text, isError: r.isError })) })) })
-    if (new TextEncoder().encode(body).length > 3_500_000) return { skip: `fold: ${span(m.from, m.to)} is too large to archive in one file; remember it as smaller spans` }
-    await $.fs.write(path, body)
-    if ((await $.fs.read(path)) !== body) return { skip: `fold: archive of ${span(m.from, m.to)} did not read back identically` }
+    const werr = await writeArchive($, path, body)
+    if (werr) return { skip: `fold: ${span(m.from, m.to)}: ${werr}` }
     const tokens = slice.reduce((s, x) => s + est(x), 0)
     const when = m.writtenAtTurn != null ? ` (written at ⟨#${m.writtenAtTurn}⟩)` : ''
     const q = ag.quarantine.has(`${m.from}-${m.to}`)
@@ -604,6 +661,36 @@ async function optedOut($: any): Promise<boolean> {
   optedOutMemo = (await $.fs.exists(`${d}/${await $.session.id()}`)) || (await $.fs.exists(`${d}/ALL`))
   return optedOutMemo
 }
+/** ⟨#0⟩ as a fact, never a request: when the opening has no fitting memory of the agent's and could
+ *  fold if the agent chose to remember it (firstTurn 'agent', not pinned). '' otherwise.
+ *  cur: the turn the notice will be read in. tentative: it may still be ⟨#0⟩ (a turn end with only
+ *  ⟨#0⟩ so far: the next turn may arrive without a prompt, a /goal continuation or a task
+ *  notification, and ⟨#0⟩ is then still current). minPct: below it, say nothing. */
+export function zeroPhrase(turns: Turn[], ag: Agent, cur: number, tentative = false, minPct = 0): string {
+  if (firstTurn !== 'agent' || (cur < 1 && !tentative) || ag.pins.has(0)) return ''
+  const live = turns.filter(t => !t.folded), t0 = live.find(t => t.n === 0)
+  if (!t0) return ''
+  const own0 = ag.mems.filter(m => m.author === 'self' && m.from === 0)
+  if (own0.some(m => stillFits(turns, m))) return ''
+  if (own0.length) { const m = own0[0]; return `your memory of ${span(m.from, m.to)}, which no longer matches those turns (a fresh memory starting at ⟨#0⟩ replaces it)` }
+  const total = live.reduce((x, t) => x + t.tokens, 0) || 1
+  const pct = Math.round(100 * t0.tokens / total)
+  if (pct < minPct) return ''
+  return `your opening turn ⟨#0⟩ (~${pct}% of the conversation so far), which folds only if you choose to remember it` + (tentative ? ', once a later turn has begun with a new prompt' : '')
+}
+/** At the ceiling: what the agent can actually do, said plainly, for the turn in which it is READ.
+ *  Never asks for a memory that can't be written (a /goal run is all one turn until a later turn
+ *  begins: drill 2026-12-09, two refused remembers). */
+export function ceilingAsk(turns: Turn[], ag: Agent, cur: number, g: string, tentative = false): string {
+  if (g) { const z = zeroPhrase(turns, ag, cur, tentative, 10); return `Unmemoried: ${g}. Please write memories now with remember(from_turn, to_turn, text).${z ? ` Separately, ${z}.` : ''} Deferral doesn't apply at the ceiling. A Doctor has been requested and may fold with signed notes if you can't.` }
+  if (cur === 0 && !tentative) return firstTurn === 'agent'
+    ? 'Everything so far is one turn, the current one, so there is nothing to remember yet; the opening can be remembered once a later turn begins.'
+    : 'Everything so far is one turn, the current one, and the opening stays verbatim in this installation, so nothing can fold until there are later turns.'
+  const zero = zeroPhrase(turns, ag, cur, tentative)
+  const from1 = 'Every older turn from ⟨#1⟩ on, outside the most recent ones, has a memory or a pin'
+  if (zero) return `${from1}; what remains is ${zero}.`
+  return `${from1}${firstTurn === 'keep' ? ' (⟨#0⟩ stays verbatim in this installation)' : ''}; nothing more can fold until more turns pass.`
+}
 async function midTurnCheck($: any) {
   try {
     if (await optedOut($)) return
@@ -626,7 +713,7 @@ async function midTurnCheck($: any) {
     // (sandbox drill 2026-10-13: four identical notices in one turn, none of them actionable)
     if (after >= c.ceiling && !g && !firstAtCeiling) return
     if (after >= c.ceiling) {
-      pendingNotice = `[fold notice — at the ceiling, mid-turn] Context is ~${k(u.tokens)} (ceiling ${k(c.ceiling)}); about ${k(after)} would remain after folding what has a memory. Folds happen when this turn ends. Unmemoried: ${g || '(none outside the most recent turns)'}. Please write memories now with remember(from_turn, to_turn, text), and consider ending the turn soon so they can fold. A Doctor has been requested.`
+      pendingNotice = `[fold notice — at the ceiling, mid-turn] Context is ~${k(u.tokens)} (ceiling ${k(c.ceiling)}); about ${k(after)} would remain after folding what has a memory. Folds happen when this turn ends. ${ceilingAsk(turns, ag, cur, g)}`
       await writeTurnMap($, msgs, turns, u.tokens, c, 'at_ceiling', after)
     } else if (g && u.tokens > c.budget) {
       pendingNotice = `[fold notice] Context is ~${k(u.tokens)} mid-turn, over the ${k(c.budget)} budget. Folds happen when this turn ends, and only for spans with a memory. Unmemoried: ${g}. Use remember(from_turn, to_turn, text) in your own words.`
@@ -643,7 +730,7 @@ async function writeTurnMap($: any, msgs: readonly SessionMessage[], turns: Turn
   const turnKeys: string[] = [], previews: string[] = []
   for (const t of turns) {
     if (t.folded) { for (let n = t.folded[0]; n <= t.folded[1]; n++) { turnKeys[n] = ''; previews[n] = '(folded)' } continue }
-    turnKeys[t.n] = t.key; previews[t.n] = said(msgs[t.start].text).replace(/\s+/g, ' ').slice(0, 120)
+    turnKeys[t.n] = t.key; previews[t.n] = said(msgs[t.prompt ?? t.start].text).replace(/\s+/g, ' ').slice(0, 120)
   }
   const folded = turns.filter(t => t.folded).map(t => t.folded)
   const path = `${await dirOf($)}/turnmap.json`
@@ -673,7 +760,7 @@ async function writeTurnTexts($: any, msgs: readonly SessionMessage[], turns: Tu
     const body = JSON.stringify({ n: t.n, key: t.key, messages: msgs.slice(t.start, t.end + 1).map(x => ({ role: x.role, text: x.text,
       toolUses: (x.toolUses ?? []).map(u => ({ tool: u.tool, input: JSON.stringify(u.input ?? {}).slice(0, 4000), text: String(u.text ?? '').slice(0, 4000) })),
       toolResults: (x.toolResults ?? []).map((r: any) => ({ text: String(r.text ?? '').slice(0, 4000) })) })) })
-    await $.fs.write(path, new TextEncoder().encode(body).length < 3_500_000 ? body : JSON.stringify({ n: t.n, key: t.key, tooLarge: true, opening: String(msgs[t.start].text ?? '').slice(0, 200_000) }))
+    await $.fs.write(path, new TextEncoder().encode(body).length < 3_500_000 ? body : JSON.stringify({ n: t.n, key: t.key, tooLarge: true, opening: String(msgs[t.prompt ?? t.start].text ?? '').slice(0, 200_000) }))
     writtenTexts.add(`${dir}/${name}`)
   }
 }
@@ -687,7 +774,7 @@ async function writeOpenings($: any, msgs: readonly SessionMessage[], turns: Tur
     if (t.folded || !t.key) continue
     const name = `${t.n}-${t.key}`
     if (writtenTexts.has(`${dir}/${name}`) || await $.fs.exists(`${dir}/${name}.json`) || await $.fs.exists(`${dir}/${name}.open.json`)) continue
-    await $.fs.write(`${dir}/${name}.open.json`, JSON.stringify({ n: t.n, key: t.key, opening: String(msgs[t.start].text ?? '').slice(0, 200_000) }))
+    await $.fs.write(`${dir}/${name}.open.json`, JSON.stringify({ n: t.n, key: t.key, opening: String(msgs[t.prompt ?? t.start].text ?? '').slice(0, 200_000) }))
   }
 }
 /** A Doctor's notice not yet delivered becomes the next hidden notice (once). */
@@ -926,7 +1013,8 @@ async function compactAnswer($: any, e: any, next: any): Promise<any> {
       // the engine asked because by ITS count it is at its threshold; our reading may be a request
       // behind (a batch of tool results), so take the larger of real usage and the calibrated estimate.
       // With no reading at all (right after a fold, or a resume), the estimate is all there is.
-      const tokens = Math.max(u?.tokens ?? 0, calibrated(turns.reduce((x, t) => x + t.tokens, 0)))
+      const estAll = turns.length ? turns.reduce((x, t) => x + t.tokens, 0) : e.messages.reduce((x: number, m: any) => x + est(m), 0) // no prompt yet: every row
+      const tokens = Math.max(u?.tokens ?? 0, calibrated(estAll))
       let pick = await pickSpans($, turns, ag, tokens, c)
       let overPinsNow = false
       if (!u?.tokens && tokens >= c.ceiling) {
@@ -935,7 +1023,9 @@ async function compactAnswer($: any, e: any, next: any): Promise<any> {
         await log($, { event: 'auto-no-usage', estimate: tokens, folding: all.length })
         pick = { spans: [...pick.spans, ...all.filter(([a, b]) => !pick.spans.some(([x, y]) => x === a && y === b))], saved: 0, overDefer: true }
       }
-      const atLimit = tokens >= emergencyFor(u?.window ?? 200_000, c)
+      // a summary can't be undone: with a real reading, only the reading decides it (an estimate can
+      // run well high on tool-heavy output); the estimate decides only when there is no reading at all
+      const atLimit = (u?.tokens ? u.tokens : tokens) >= emergencyFor(u?.window ?? 200_000, c)
       if (!pick.spans.length && atLimit && lastResort === 'summary') {
         // at the limit, where the alternative is Claude Code's summary of everything (pins
         // included): the agent's own memories fold instead, over its pins and the recent tail
@@ -1092,7 +1182,7 @@ export const register: Register = (on, options) => {
       if (t.folded) { lines.push(`  F ${span(...t.folded)} folded${t.doctorFold ? ' by a Doctor (replace with remember on exactly this span)' : ' (your own memory)'}`); continue }
       const mk = ag.mems.find(m => t.n >= m.from && t.n <= m.to)
       const mark = ag.pins.has(t.n) ? 'p' : mk ? (stillFits(turns, mk) ? 'm' : 's') : ' '
-      lines.push(`  ${mark} ⟨#${t.n}⟩ ~${k(t.tokens)}  ${own(msgs[t.start].text).replace(/\s+/g, ' ').slice(0, 90)}`)
+      lines.push(`  ${mark} ⟨#${t.n}⟩ ~${k(t.tokens)}  ${own(msgs[t.prompt ?? t.start].text).replace(/\s+/g, ' ').slice(0, 90)}`)
     }
     lines.push('  (F folded · m has your memory · s a memory that no longer matches its turns (rewrite it) · p pinned)')
     if (ag.corrupt.length) lines.push(`WARNING: unreadable event file(s) ${ag.corrupt.join(', ')} in agent.d/: folding is off until someone looks (a Doctor, or the person you work with).`)
@@ -1113,7 +1203,7 @@ export const register: Register = (on, options) => {
     if (!doctorFolded) for (let t = a; t <= b; t++) if (!byN.has(t)) return fail(`⟨#${t}⟩ is already folded or doesn't exist. (A span a Doctor folded can be replaced with your own memory: use exactly its span.)`)
     if (text.length < 20) return fail('That memory is very short; write what you would actually want to recall.')
     const ag = await readAgent($)
-    const clash = ag.mems.find(m => m.author === 'self' && !(m.from === a && m.to === b) && !(b < m.from || a > m.to))
+    const clash = ag.mems.find(m => m.author === 'self' && !(m.from === a && m.to === b) && !(b < m.from || a > m.to) && stillFits(turns, m)) // a stale memory never folds: writing over it is allowed
     if (clash) return fail(`Overlaps your memory ${span(clash.from, clash.to)}; use the same span to replace it, or a span that doesn't overlap.`)
     if (doctorFolded) {
       // keys of the folded turns live with the Doctor's note (taken from the turn map then)
@@ -1123,7 +1213,7 @@ export const register: Register = (on, options) => {
       return { result: `Memory of ${span(a, b)} saved (${text.length} chars). It replaces the Doctor's note at the next fold (right after this turn).` }
     }
     await addEvent($, { type: 'remember', from: a, to: b, text, author: 'self',
-      fromKey: byN.get(a)!.key, toKey: byN.get(b)!.key, spanKey2: spanKeyOf(turns, a, b), writtenAtTurn: cur })
+      fromKey: byN.get(a)!.key, toKey: byN.get(b)!.key, spanKey3: spanKeyOf(turns, a, b, 3), spanKey2: spanKeyOf(turns, a, b, 2), writtenAtTurn: cur })
     const pinned = [...ag.pins].filter(t => t >= a && t <= b)
     return { result: `Memory of ${span(a, b)} saved (${text.length} chars).` + (pinned.length ? ` ${pinned.map(t => `⟨#${t}⟩`).join(', ')} is pinned, so this span won't fold until unpinned (except at the hard limit, if nothing else can).` : '') }
   })
@@ -1148,7 +1238,8 @@ export const register: Register = (on, options) => {
     for (const [x, y] of hits) {
       const qs = agR.quarantine.get(`${x}-${y}`)
       if (qs !== undefined) { parts.push(`=== ${span(x, y)} (quarantined by a Doctor; summary only) ===\n${qs}`); continue }
-      const arch = JSON.parse(await $.fs.read(await archPath($, x, y)))
+      const arch = await readArchive($, await archPath($, x, y))
+      if (!arch) { parts.push(`=== ${span(x, y)}: the archive isn't readable here (incomplete or moved); the session transcript file keeps the full text ===`); continue }
       const body = arch.messages.map((m: any) => {
         const lines = [own(m.text) ? `[${m.role}] ${own(m.text)}` : '']
         for (const u of m.toolUses ?? []) lines.push(`[tool call ${u.tool}] ${JSON.stringify(u.input).slice(0, 400)}`)
@@ -1214,7 +1305,7 @@ export const register: Register = (on, options) => {
     const wasPaused = !!pausedTurn && e.turnId === pausedTurn
     if (wasPaused) {
       pausedTurn = null
-      resumeNote = `[fold] I paused your last turn because the context was near its limit, so the conversation doesn't hit the hard limit mid-task. Please write memories for older turns with remember(from_turn, to_turn, text) (fold_status shows the turn map), then carry on with what you were doing, preferring smaller reads.`
+      resumeNote = `[fold] I paused your last turn because the context was near its limit, so the conversation doesn't hit the hard limit mid-task. This is routine, not a mistake on your part. fold_status shows the turn map. Please carry on with what you were doing, preferring smaller reads.`
       scheduleResume($)
     }
     try {
@@ -1223,8 +1314,10 @@ export const register: Register = (on, options) => {
       const c = cfgFor(u.window ?? 200_000)
       const msgs = await view($)
       const turns = segment(msgs, await tagOf($)), ag = await readAgent($)
-      await saveCalib($, u.tokens, turns.reduce((x, t) => x + t.tokens, 0))
+      if (turns.length) await saveCalib($, u.tokens, turns.reduce((x, t) => x + t.tokens, 0))   // no prompt yet: nothing to calibrate against
       const cur = turns.filter(t => !t.folded).at(-1)?.n ?? 0
+      // notices from here are read in the next turn: a next prompt starts ⟨#cur+1⟩, or ⟨#0⟩ if none yet
+      const readCur = turns.length ? cur + 1 : 0
       const k = (n: number) => `${Math.round(n / 1000)}k`
       const g = gaps(turns, ag, c.tail)
       const lastN = await read($, lastNoticeTurn)
@@ -1235,8 +1328,11 @@ export const register: Register = (on, options) => {
         const line = emergencyFor(u.window, c)
         resumeNote = `[fold] I paused your last turn at ~${k(nowTokens)} of context (my emergency line is ${k(line)} in a ${k(u.window)} window) so the conversation doesn't hit its hard limit mid-task. This is routine, not a mistake on your part. `
           + (planned.length ? `Folding ${planned.map(([a, b]) => span(a, b)).join(', ')} now (the spans you'd written memories for); about ${k(after)} remains. ` : `Nothing could fold: no older span has a memory yet. `)
-          + (g ? `Unmemoried: ${g}. Please write memories for older turns with remember(from_turn, to_turn, text) first, ` : `Please `)
-          + `then carry on with what you were doing. If a tool result is what made the context jump, prefer smaller reads from here.`
+          + (g ? `Unmemoried: ${g}. Please write memories for older turns with remember(from_turn, to_turn, text) first, `
+            : !turns.length ? `Everything so far, with this note, is your opening turn ⟨#0⟩. It is still the current turn, so it can't be remembered yet${firstTurn === 'agent' ? '; once a later turn begins (your next prompt), it can' : ', and it stays verbatim in this installation'}. Please `
+            : zeroPhrase(turns, ag, readCur) ? `Every older turn from ⟨#1⟩ on has a memory or a pin; what remains is ${zeroPhrase(turns, ag, readCur)}. Please `
+            : `Please `)
+          + `${g ? 'then ' : ''}carry on with what you were doing. If a tool result is what made the context jump, prefer smaller reads from here.`
       }
       // honesty: 'after' is what remains once the planned fold lands. If the last turn's planned
       // fold never landed (the context is still over budget and the map still says pending),
@@ -1247,12 +1343,12 @@ export const register: Register = (on, options) => {
       if (stuck) await log($, { event: 'fold-not-landing', since: prevPending, tokens: u.tokens })
       const shown = stuck ? u.tokens : after
       const st = statusOf(shown, c, ag, cur)
-      if (st === 'at_ceiling') {
+      if (st === 'at_ceiling' && !wasPaused) {
         // every turn while it lasts: what has a memory is already folding; the rest needs one
-        pendingNotice = `[fold notice — at the ceiling] Context is ~${k(shown)} ${stuck ? '(the planned fold has not landed)' : 'after folding everything that has a memory'} (ceiling ${k(c.ceiling)}). Only spans with a memory can fold. Unmemoried: ${g || '(none outside the most recent turns)'}. Please write memories now with remember(from_turn, to_turn, text). Deferral doesn't apply at the ceiling. A Doctor has been requested and may fold with signed notes if you can't.`
+        pendingNotice = `[fold notice — at the ceiling] Context is ~${k(shown)} ${stuck ? '(the planned fold has not landed)' : 'after folding everything that has a memory'} (ceiling ${k(c.ceiling)}). Only spans with a memory can fold. ${ceilingAsk(turns, ag, readCur, g, cur === 0 && turns.length > 0)}`
         await update($, lastNoticeTurn, () => cur)
         midNoticedTokens = u.tokens
-      } else if (u.tokens >= c.headsUp && g && cur - lastN >= 3) {
+      } else if (!wasPaused && u.tokens >= c.headsUp && g && cur - lastN >= 3) {
         pendingNotice = `[fold notice] Context is ~${k(u.tokens)} (budget ${k(c.budget)}). Older turns fold only with a memory you write. Unmemoried: ${g}. Use remember(from_turn, to_turn, text) in your own words; fold_status shows the turn map; pin keeps a turn verbatim; defer if you're mid-task.`
         await update($, lastNoticeTurn, () => cur)
         midNoticedTokens = u.tokens

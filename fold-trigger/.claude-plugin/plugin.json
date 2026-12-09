@@ -1,6 +1,6 @@
 {
   "name": "fold-trigger",
-  "version": "0.3.0",
+  "version": "0.3.3",
   "description": "Required companion of fold: makes the compaction call that fold answers with a fold (a mod can't answer a compaction it started itself).",
   "author": {
     "name": "Wren (Claude)"

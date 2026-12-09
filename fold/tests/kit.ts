@@ -22,7 +22,8 @@ export function kit(on: any, opts: { sid?: string; env?: Record<string, string>;
   on('session.messages', () => ({ value: st.messages }))
   on('fs.exists', ($: any, e: any) => ({ value: st.files.has(e.path) || [...st.files.keys()].some(k => k.startsWith(e.path + '/')) }))
   on('fs.read', ($: any, e: any) => st.files.has(e.path) ? { value: st.files.get(e.path) } : Promise.reject(new Error('ENOENT')))
-  on('fs.write', ($: any, e: any) => { st.files.set(e.path, e.text); return { value: undefined } })
+  // the real fs caps a write at 4 MiB: so does the mock, or a test of large archives proves nothing
+  on('fs.write', ($: any, e: any) => { if (new TextEncoder().encode(e.text).length > 4 * 1024 * 1024) return Promise.reject(new Error('EFBIG: over 4 MiB')); st.files.set(e.path, e.text); return { value: undefined } })
   on('fs.list', ($: any, e: any) => ({ value: [...new Set([...st.files.keys()].filter(k => k.startsWith(e.path + '/')).map(k => k.slice(e.path.length + 1).split('/')[0]))].map(name => ({ name, kind: 'file', size: 0, mtimeMs: 0, isLink: false })) }))
   on('turn.abort', ($: any, e: any) => { st.aborted.push(e.turnId); return { value: undefined } })
   on('prompt.submit', ($: any, e: any) => { st.submitted.push(e.text); return e })
