@@ -14,7 +14,9 @@ who use it describe a fold as "a turn boundary like any other".
 ## How it works
 
 1. **Turns get numbers.** Each prompt in the main conversation is turn ⟨#N⟩. Turn ⟨#0⟩, the
-   conversation's opening, never folds.
+   conversation's opening, folds only if the agent itself writes a memory of it (when the opening
+   was a task that's long done, say). Nothing ever asks it to, and a Doctor never folds it. Set
+   `firstTurn` to `keep` to hold it verbatim always.
 2. **The agent is told before it matters.** Near the budget (default: 400k on 1M models, scaled
    down for smaller windows) the agent gets a short notice naming the turns that have no memory
    yet. Notices arrive as hidden context on the agent's own messages; the person never has to
@@ -22,12 +24,12 @@ who use it describe a fold as "a turn boundary like any other".
 3. **The agent writes memories, in its own words.** `remember(from_turn, to_turn, text)`, first
    person, as long or short as the span deserves. A memory is checked against the exact turns it
    was written for; if those turns change (a rewind, an edit), it no longer applies and is never
-   used.
+   used. `fold_status` marks it stale and the agent is asked again.
 4. **Folds happen only between turns.** When a turn ends over budget, every span with a memory
    folds: the turns are replaced in the agent's view by a one-line marker and the memory. The
    marker says plainly that a fold happened and whose words follow.
 5. **Nothing is lost.** `recall(from, to)` reads the original turns back for the rest of the turn.
-   `pin` keeps a turn verbatim (the one exception: at the hard limit with nothing else to fold, the agent's own memory of a pinned turn folds rather than Claude Code summarizing everything, and the agent is told). `defer` asks for one to three more turns before folding,
+   `pin` keeps a turn verbatim (the one exception: at the hard limit with nothing else to fold, the agent's own memory of a pinned turn folds rather than Claude Code summarizing everything, and the agent is told; this includes ⟨#0⟩ unless `firstTurn` is `keep`). `defer` asks for one to three more turns before folding,
    for when the agent is mid-task. `fold_status` shows the map.
 
 Subagents are left alone: their compactions go to Claude Code as usual.
@@ -53,6 +55,10 @@ as a last resort at the hard limit, and tells the agent so plainly; memories and
 after it. If you would rather a session stop than be summarized, set `lastResort` to `never`
 (`/plugin configure fold@fold`); the session then waits at the limit until a memory or a note
 exists, and `/compact` folds them.
+
+**Settings** (`/plugin configure fold@fold`): `lastResort` (`summary` or `never`, above) and
+`firstTurn` (`agent`, the default, lets the agent fold its own opening turn by remembering it;
+`keep` holds ⟨#0⟩ verbatim always).
 
 **A fold doesn't happen.** If a planned fold hasn't landed after a couple of turns, the mod says
 so (in the band and to the agent) and reports the real context size, not the hoped-for one.

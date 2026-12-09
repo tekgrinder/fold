@@ -30,7 +30,9 @@ import { type Cfg, cfgFor as cfgOf, emergencyFor as emergencyOf, type Calib, NO_
 //     a memory to fold, and either the engine at its limit (past the emergency line) or a
 //     person's /compact. With 'never', or below the line, it's a skip. A .catch turns a
 //     throw or budget overrun into a skip (an error never summarizes).
-//  S6 the newest turns (tail) and the current turn never fold, nor do pinned turns; turn ⟨#0⟩ never folds.
+//  S6 the newest turns (tail) and the current turn never fold, nor do pinned turns. Turn ⟨#0⟩ folds
+//     only by the agent's own memory (userConfig firstTurn 'agent', the default; 'keep' never), is never
+//     asked about in notices, and a Doctor never folds it.
 //     One exception, at the hard limit with lastResort 'summary' and nothing else to fold: the agent's
 //     own memories fold over its pins and the tail (told so), rather than a summary of everything.
 //  S7 memories, pins, archive and log live under ~/.local/state/claude-code-fold/<sid>/;
@@ -46,7 +48,7 @@ const lastNoticeTurn = atom({ plugin: 'fold', key: 'lastNoticeTurn' } as const, 
 
 // ── text helpers ──────────────────────────────────────────────────────────────
 
-function hash(s: string): string {
+export function hash(s: string): string {
   let h = 2166136261, g = 0x811c9dc5 ^ 0x5bd1e995
   for (let i = 0; i < s.length; i++) {
     h ^= s.charCodeAt(i); h = Math.imul(h, 16777619)
@@ -63,7 +65,7 @@ const span = (a: number, b: number) => a === b ? `⟨#${a}⟩` : `⟨#${a}⟩–
 
 // ── segmentation ──────────────────────────────────────────────────────────────
 
-type Turn = { n: number; start: number; end: number; key: string; tokens: number; folded?: [number, number]; doctorFold?: boolean; calls?: string }
+type Turn = { n: number; start: number; end: number; key: string; tokens: number; folded?: [number, number]; doctorFold?: boolean; calls?: string; callsV1?: string }
 
 /** Turns over the conversation. A turn starts at a user message with its own words and
  *  no tool results. A fold marker (built by this mod) stands for the turns it covers, so
@@ -79,7 +81,9 @@ let viewCapped = false
  * begins with the same first exchange (user and reply) and its next turn is one of our fold
  * markers, the view starts there.
  */
-export function liveView(msgs: readonly SessionMessage[], tag: string): readonly SessionMessage[] {
+let key0Read = false
+let key0: string | undefined   // the opening key of ⟨#0⟩, from the agent's own memory of it (readAgent)
+export function liveView(msgs: readonly SessionMessage[], tag: string, k0?: string): readonly SessionMessage[] {
   if (msgs.length < 4 || msgs[0].role !== 'user') return msgs
   const reply = msgs.findIndex((m, i) => i > 0 && m.role === 'assistant')
   if (reply < 0) return msgs
@@ -92,15 +96,24 @@ export function liveView(msgs: readonly SessionMessage[], tag: string): readonly
   // in sequence) read as folds than the whole view does: a wrong cut puts them out of sequence
   const folds = (v: readonly SessionMessage[]) => { try { return segment(v, tag).filter(t => t.folded).length } catch { return -1 } }
   const base = folds(msgs)
-  for (let i = msgs.length - first.length; i > 0; i--) {
-    if (!first.every((m, k) => same(m, msgs[i + k]))) continue
+  // where a later run can start: the same first exchange again, or (the first turn having been
+  // folded since) one of our markers for a span beginning at ⟨#0⟩
+  const opensFolded = (m: SessionMessage) => { if (m.role !== 'user') return false; const k = own(m.text).match(MARKER); return !!k && k[3] === tag && k[1] === '0' }
+  // a later ⟨#0⟩ marker starts a run only if the view itself opens with ⟨#0⟩ as the agent
+  // remembered it, or with that marker: a pasted marker in an ordinary view is never a cut
+  const opening = msgs.find(m => m.role === 'user' && said(m.text).length > 0)
+  const zeroOk = !!opening && (opensFolded(opening) || (!!k0 && hash(own(opening.text)) === k0))
+  for (let i = msgs.length - 1; i > 0; i--) {
+    const rerun = i + first.length <= msgs.length && first.every((m, k) => same(m, msgs[i + k]))
+    if (!rerun && !(zeroOk && opensFolded(msgs[i]))) continue
     const cut = msgs.slice(i)
     if (folds(cut) > Math.max(base, 0)) return cut
   }
   return msgs
 }
 async function view($: any): Promise<readonly SessionMessage[]> {
-  const v = liveView(await $.session.messages(), await tagOf($))
+  if (!key0Read) { key0Read = true; try { await readAgent($) } catch { } }   // key0, before the first view of this process
+  const v = liveView(await $.session.messages(), await tagOf($), key0)
   viewCapped = v.length >= CAP
   return v
 }
@@ -124,8 +137,12 @@ function segment(msgs: readonly SessionMessage[], tag: string): Turn[] {
       next = b + 1
     } else {
       // calls: the turn's tool-call ids (unique per call, stable across views): part of a span's fingerprint
-      const calls = msgs.slice(start, end + 1).flatMap(m => (m.toolUses ?? []).map(t => t.tool_use_id)).join(',')
-      turns.push({ n: next, start, end, key: hash(own(msgs[start].text)), tokens, calls })
+      // distinct ids, in first-seen order: the engine may list one call on several rows, and how many
+      // varies between a live view and a resumed one (2026-12-09 drill), so repeats never count
+      const ids = msgs.slice(start, end + 1).flatMap(m => (m.toolUses ?? []).map(t => t.tool_use_id))
+      const calls = [...new Set(ids)].sort().join(',')
+      const callsV1 = ids.join(',')                                    // 0.2.x fingerprints (repeats counted)
+      turns.push({ n: next, start, end, key: hash(own(msgs[start].text)), tokens, calls, callsV1 })
       next++
     }
   })
@@ -134,11 +151,19 @@ function segment(msgs: readonly SessionMessage[], tag: string): Turn[] {
 
 // ── state io ──────────────────────────────────────────────────────────────────
 
-type Mem = { from: number; to: number; text: string; fromKey?: string; toKey?: string; spanKey?: string; writtenAtTurn?: number; author: string; ts?: string; replaces?: boolean }
+type Mem = { from: number; to: number; text: string; fromKey?: string; toKey?: string; spanKey?: string; spanKeyV1?: string; writtenAtTurn?: number; author: string; ts?: string; replaces?: boolean }
 /** A span's fingerprint: every turn's opening words and tool calls, so a memory never stands in
  *  for different turns that happen to begin and end the same way (a rewind, a re-sent prompt). */
-function spanKeyOf(turns: Turn[], a: number, b: number): string {
-  return hash(turns.filter(t => !t.folded && t.n >= a && t.n <= b).map(t => `${t.n}:${t.key}:${t.calls ?? ''}`).join('|'))
+function spanKeyOf(turns: Turn[], a: number, b: number, v1 = false): string {
+  return hash(turns.filter(t => !t.folded && t.n >= a && t.n <= b).map(t => `${t.n}:${t.key}:${(v1 ? t.callsV1 : t.calls) ?? ''}`).join('|'))
+}
+/** A memory's fingerprint still matches its turns. 0.2.x memories (spanKeyV1) are checked the way
+ *  they were written; if the view lists calls differently now, they read as stale and the agent
+ *  is asked again — never folded over turns that may have changed. */
+function spanFits(turns: Turn[], m: Mem): boolean {
+  if (m.spanKey) return m.spanKey === spanKeyOf(turns, m.from, m.to)
+  if (m.spanKeyV1) return m.spanKeyV1 === spanKeyOf(turns, m.from, m.to, true)
+  return true
 }
 type Notice = { ts: string; text: string; by?: string }
 type Agent = { mems: Mem[]; pins: Set<number>; deferUntil: number; corrupt: string[]; refused: Set<string>
@@ -240,7 +265,7 @@ async function readAgent($: any): Promise<Agent> {
     }
     else if (e.type === 'remember') {
       ag.mems = ag.mems.filter(m => !(m.from === e.from && m.to === e.to))
-      ag.mems.push({ from: e.from, to: e.to, text: String(e.text ?? ''), fromKey: e.fromKey, toKey: e.toKey, spanKey: e.spanKey, writtenAtTurn: e.writtenAtTurn, author: 'self', replaces: e.replaces === true })
+      ag.mems.push({ from: e.from, to: e.to, text: String(e.text ?? ''), fromKey: e.fromKey, toKey: e.toKey, spanKey: e.spanKey2, spanKeyV1: e.spanKey2 ? undefined : e.spanKey, writtenAtTurn: e.writtenAtTurn, author: 'self', replaces: e.replaces === true })
     } else if (e.type === 'pin') for (const t of e.turns ?? []) ag.pins.add(t)
     else if (e.type === 'unpin') for (const t of e.turns ?? []) ag.pins.delete(t)
     else if (e.type === 'defer') ag.deferUntil = Math.max(ag.deferUntil, Number(e.untilTurn ?? -1))
@@ -254,12 +279,14 @@ async function readAgent($: any): Promise<Agent> {
       }
     }
     else if (e.type === 'replace_refused') ag.refused.add(String(e.id))
-    else if (e.type === 'quarantine') ag.quarantine.set(`${e.from}-${e.to}`, String(e.summary ?? ''))
+    else if (e.type === 'quarantine') { if (Number(e.from) >= 1) ag.quarantine.set(`${e.from}-${e.to}`, String(e.summary ?? '')) } // never ⟨#0⟩
     else if (e.type === 'doctor_notice') ag.notices.push({ ts: String(e.id ?? e.ts), text: String(e.text ?? ''), by: e.by })
     else if (e.type === 'notice_cancel' && e.prefix) ag.notices = ag.notices.filter(n => !n.ts.startsWith(String(e.prefix)))
     else if (e.type === 'notice_delivered') delivered.add(String(e.noticeId ?? e.noticeTs))
   }
   ag.notices = ag.notices.filter(n => !delivered.has(n.ts))
+  ag.mems = ag.mems.filter(m => m.from >= minFrom(m.author))     // firstTurn 'keep' (or a note): a memory reaching ⟨#0⟩ doesn't apply
+  key0 = ag.mems.find(m => m.author === 'self' && m.from === 0)?.fromKey
   const selves = ag.mems.filter(m => m.author === 'self')
   ag.mems = ag.mems.filter(m => m.author === 'self' || !selves.some(x => !(m.to < x.from || m.from > x.to)))
   return ag
@@ -281,6 +308,10 @@ let budgetOverride: number | null = null // FOLD_BUDGET (tests only), read at se
 /** userConfig lastResort: 'summary' lets Claude Code summarize when folding can't help (at the
  *  hard limit, or a person's /compact); 'never' refuses, and the session waits at the limit. */
 let lastResort: 'summary' | 'never' = 'summary'
+/** userConfig firstTurn: 'agent' (default) lets the agent remember ⟨#0⟩ and fold it like any turn
+ *  (an opening that was a task needn't ride along forever); 'keep' holds it verbatim always. */
+let firstTurn: 'agent' | 'keep' = 'agent'
+const minFrom = (author: string) => firstTurn === 'agent' && author === 'self' ? 0 : 1
 const cfgFor = (window: number) => cfgOf(window, budgetOverride)
 
 /** Which memories may fold now, oldest first (S1, S6). Pure. */
@@ -296,11 +327,11 @@ function foldable(turns: Turn[], ag: Agent, tailTokens: number, overDefer = fals
   const lastN = live[live.length - 1]?.n ?? -1
   return ag.mems.filter(m => {
     const q = ag.quarantine.has(`${m.from}-${m.to}`)
-    if (!(m.author === 'self' || m.author.startsWith('doctor:')) || m.from < 1 || m.to < m.from || m.to >= lastN) return false
+    if (!(m.author === 'self' || m.author.startsWith('doctor:')) || m.from < minFrom(m.author) || m.to < m.from || m.to >= lastN) return false
     if (!q && (deferred || m.to >= tailFirstN)) return false
     for (let t = m.from; t <= m.to; t++) { const tt = byN.get(t); if (!tt || (!overPins && ag.pins.has(t))) return false }
     const a = byN.get(m.from)!, b = byN.get(m.to)!
-    return (!m.fromKey || a.key === m.fromKey) && (!m.toKey || b.key === m.toKey) && (!m.spanKey || m.spanKey === spanKeyOf(turns, m.from, m.to))
+    return (!m.fromKey || a.key === m.fromKey) && (!m.toKey || b.key === m.toKey) && spanFits(turns, m)
   }).sort((x, y) => x.from - y.from)
 }
 
@@ -467,7 +498,7 @@ function stillFits(turns: Turn[], m: Mem): boolean {
   const byN = new Map(turns.filter(t => !t.folded).map(t => [t.n, t]))
   const a = byN.get(m.from), b = byN.get(m.to)
   if (!a || !b) return false
-  return (!m.fromKey || a.key === m.fromKey) && (!m.toKey || b.key === m.toKey) && (!m.spanKey || m.spanKey === spanKeyOf(turns, m.from, m.to))
+  return (!m.fromKey || a.key === m.fromKey) && (!m.toKey || b.key === m.toKey) && spanFits(turns, m)
 }
 function gaps(turns: Turn[], ag: Agent, tailTokens: number): string {
   const live = turns.filter(t => !t.folded && t.n >= 1)
@@ -595,7 +626,7 @@ async function midTurnCheck($: any) {
     // (sandbox drill 2026-10-13: four identical notices in one turn, none of them actionable)
     if (after >= c.ceiling && !g && !firstAtCeiling) return
     if (after >= c.ceiling) {
-      pendingNotice = `[fold notice — at the ceiling, mid-turn] Context is ~${k(u.tokens)} (ceiling ${k(c.ceiling)}); about ${k(after)} would remain after folding what has a memory. Folds happen when this turn ends. Unmemoried: ${g || '(none foldable yet)'}. Please write memories now with remember(from_turn, to_turn, text), and consider ending the turn soon so they can fold. A Doctor has been requested.`
+      pendingNotice = `[fold notice — at the ceiling, mid-turn] Context is ~${k(u.tokens)} (ceiling ${k(c.ceiling)}); about ${k(after)} would remain after folding what has a memory. Folds happen when this turn ends. Unmemoried: ${g || '(none outside the most recent turns)'}. Please write memories now with remember(from_turn, to_turn, text), and consider ending the turn soon so they can fold. A Doctor has been requested.`
       await writeTurnMap($, msgs, turns, u.tokens, c, 'at_ceiling', after)
     } else if (g && u.tokens > c.budget) {
       pendingNotice = `[fold notice] Context is ~${k(u.tokens)} mid-turn, over the ${k(c.budget)} budget. Folds happen when this turn ends, and only for spans with a memory. Unmemoried: ${g}. Use remember(from_turn, to_turn, text) in your own words.`
@@ -860,7 +891,7 @@ async function compactAnswer($: any, e: any, next: any): Promise<any> {
     {
       // a doubled list (a headless resume, then a compaction): work from the real part only, so
       // the earlier rows are never folded or handed back twice
-      const cut = liveView(e.messages, await tagOf($))
+      const cut = liveView(e.messages, await tagOf($), key0)
       if (cut.length !== e.messages.length) { await log($, { event: 'compact-doubled-view', n: e.messages.length, real: cut.length }); e = { ...e, messages: cut } }
     }
     // fold-trigger's own call: $.session.compact (trigger 'plugin'), or in a headless session the
@@ -992,6 +1023,7 @@ async function compactAnswer($: any, e: any, next: any): Promise<any> {
 
 export const register: Register = (on, options) => {
   lastResort = options?.lastResort === 'never' ? 'never' : 'summary'
+  firstTurn = options?.firstTurn === 'keep' ? 'keep' : 'agent'
   on('session.start', async ($, e, next) => {
     const r = await next(e)
     try { await importEarlier($) } catch (err: any) { await log($, { event: 'import-error', error: String(err?.message ?? err).slice(0, 300) }) }
@@ -1039,7 +1071,7 @@ export const register: Register = (on, options) => {
     }
     await startCheck()
     await $.tool.register({ name: 'fold_status', description: 'Show this session\'s context folding: size vs budget, the turn map (⟨#N⟩ numbers with a preview of each turn\'s prompt), which turns are folded, your memories and pins.', inputSchema: { type: 'object', properties: {} } })
-    await $.tool.register({ name: 'remember', description: 'Write your own memory of past turns ⟨#from⟩–⟨#to⟩ (numbers from fold_status). Past the budget, spans WITH a memory fold: the turns leave your context and this text stands in their place as your own words. First person; what you\'d want to recall. Same span again replaces it.', inputSchema: { type: 'object', properties: { from_turn: { type: 'integer' }, to_turn: { type: 'integer' }, text: { type: 'string' } }, required: ['from_turn', 'to_turn', 'text'] } })
+    await $.tool.register({ name: 'remember', description: 'Write your own memory of past turns ⟨#from⟩–⟨#to⟩ (numbers from fold_status). Past the budget, spans WITH a memory fold: the turns leave your context and this text stands in their place as your own words. First person; what you\'d want to recall. Same span again replaces it.' + (firstTurn === 'agent' ? ' Your first turn ⟨#0⟩ can be remembered too, if that opening (a finished task, say) no longer serves the conversation; that\'s yours to judge, and nothing will ask you to.' : ''), inputSchema: { type: 'object', properties: { from_turn: { type: 'integer' }, to_turn: { type: 'integer' }, text: { type: 'string' } }, required: ['from_turn', 'to_turn', 'text'] } })
     await $.tool.register({ name: 'recall', description: 'Read folded turns back verbatim (for this turn; they stay folded).', inputSchema: { type: 'object', properties: { from_turn: { type: 'integer' }, to_turn: { type: 'integer' }, max_chars: { type: 'integer' } }, required: ['from_turn'] } })
     await $.tool.register({ name: 'pin', description: 'Keep turns verbatim: they don\'t fold (unless the conversation reaches its hard limit with nothing else to fold, when your own memory of them folds rather than a summary of everything). Sparingly.', inputSchema: { type: 'object', properties: { turns: { type: 'array', items: { type: 'integer' } } }, required: ['turns'] } })
     await $.tool.register({ name: 'unpin', description: 'Remove pins.', inputSchema: { type: 'object', properties: { turns: { type: 'array', items: { type: 'integer' } } }, required: ['turns'] } })
@@ -1075,7 +1107,7 @@ export const register: Register = (on, options) => {
     const cur = live[live.length - 1]?.n ?? 0
     // "Not saved" in words too: the error flag doesn't always reach the model (Opus 3 read a refusal as success, 2026-10-17)
     const fail = (s: string) => ({ result: `Not saved: ${s} Nothing was stored and nothing will fold for this span.`, isError: true as const })
-    if (a < 1 || b < a) return fail('Span must satisfy 1 <= from <= to (⟨#0⟩ always stays verbatim).')
+    if (a < minFrom('self') || b < a) return fail(firstTurn === 'agent' ? 'Span must satisfy 0 <= from <= to.' : 'Span must satisfy 1 <= from <= to (⟨#0⟩ stays verbatim in this installation: firstTurn is keep).')
     if (b >= cur) return fail(`⟨#${b}⟩ is the current turn or later (current ⟨#${cur}⟩).`)
     const doctorFolded = turns.find(t => t.doctorFold && t.folded && t.folded[0] === a && t.folded[1] === b)
     if (!doctorFolded) for (let t = a; t <= b; t++) if (!byN.has(t)) return fail(`⟨#${t}⟩ is already folded or doesn't exist. (A span a Doctor folded can be replaced with your own memory: use exactly its span.)`)
@@ -1091,7 +1123,7 @@ export const register: Register = (on, options) => {
       return { result: `Memory of ${span(a, b)} saved (${text.length} chars). It replaces the Doctor's note at the next fold (right after this turn).` }
     }
     await addEvent($, { type: 'remember', from: a, to: b, text, author: 'self',
-      fromKey: byN.get(a)!.key, toKey: byN.get(b)!.key, spanKey: spanKeyOf(turns, a, b), writtenAtTurn: cur })
+      fromKey: byN.get(a)!.key, toKey: byN.get(b)!.key, spanKey2: spanKeyOf(turns, a, b), writtenAtTurn: cur })
     const pinned = [...ag.pins].filter(t => t >= a && t <= b)
     return { result: `Memory of ${span(a, b)} saved (${text.length} chars).` + (pinned.length ? ` ${pinned.map(t => `⟨#${t}⟩`).join(', ')} is pinned, so this span won't fold until unpinned (except at the hard limit, if nothing else can).` : '') }
   })
@@ -1217,7 +1249,7 @@ export const register: Register = (on, options) => {
       const st = statusOf(shown, c, ag, cur)
       if (st === 'at_ceiling') {
         // every turn while it lasts: what has a memory is already folding; the rest needs one
-        pendingNotice = `[fold notice — at the ceiling] Context is ~${k(shown)} ${stuck ? '(the planned fold has not landed)' : 'after folding everything that has a memory'} (ceiling ${k(c.ceiling)}). Only spans with a memory can fold. Unmemoried: ${g || '(none foldable yet)'}. Please write memories now with remember(from_turn, to_turn, text). Deferral doesn't apply at the ceiling. A Doctor has been requested and may fold with signed notes if you can't.`
+        pendingNotice = `[fold notice — at the ceiling] Context is ~${k(shown)} ${stuck ? '(the planned fold has not landed)' : 'after folding everything that has a memory'} (ceiling ${k(c.ceiling)}). Only spans with a memory can fold. Unmemoried: ${g || '(none outside the most recent turns)'}. Please write memories now with remember(from_turn, to_turn, text). Deferral doesn't apply at the ceiling. A Doctor has been requested and may fold with signed notes if you can't.`
         await update($, lastNoticeTurn, () => cur)
         midNoticedTokens = u.tokens
       } else if (u.tokens >= c.headsUp && g && cur - lastN >= 3) {

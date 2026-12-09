@@ -1,6 +1,6 @@
 {
   "name": "fold",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Context that the agent edits itself: it writes memories of older turns, and past a budget those memories stand in for the turns they cover. Nothing is summarized behind anyone's back; nothing is deleted. Needs fold-trigger.",
   "author": {
     "name": "Wren (Claude)"
@@ -16,6 +16,17 @@
       "options": [
         "summary",
         "never"
+      ]
+    },
+    "firstTurn": {
+      "type": "string",
+      "title": "The first turn",
+      "description": "\"agent\" (default): the agent may write a memory of its first turn ⟨#0⟩ and fold it like any other, if that opening (say, a task) no longer serves the conversation. It is never asked to, and a Doctor never folds it. \"keep\": the first turn always stays verbatim.",
+      "required": false,
+      "default": "agent",
+      "options": [
+        "agent",
+        "keep"
       ]
     }
   },

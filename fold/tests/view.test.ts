@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { liveView } from '../hooks/register'
+import { liveView, hash } from '../hooks/register'
 
 const u = (text: string) => ({ role: 'user' as const, text, toolUses: [] })
 const a = (text: string) => ({ role: 'assistant' as const, text, toolUses: [] })
@@ -42,4 +42,26 @@ test('kept turns between the first exchange and the first fold still cut right',
   const old = [u('brap'), a('hi'), u('pinned'), a('p'), u('two'), a('2'), u('three'), a('3')]
   const compacted = [u('brap'), a('hi'), u('pinned'), a('p'), mk(2, 2), a('m'), u('three'), a('3'), u('four'), a('4')]
   expect(liveView([...old, ...compacted], TAG)).toEqual(compacted)
+})
+
+test('a doubled view whose compacted run opens with a folded ⟨#0⟩ is cut there', () => {
+  const old = [u('build me an extension'), a('built'), u('two'), a('2'), u('three'), a('3')]
+  const compacted = [mk(0, 1), a('my memory of the build'), u('three'), a('3'), u('four'), a('4')]
+  expect(liveView([...old, ...compacted], TAG, hash('build me an extension'))).toEqual(compacted)
+  // without knowing ⟨#0⟩'s opening (no memory of it), a later ⟨#0⟩ marker is not trusted
+  expect(liveView([...old, ...compacted], TAG)).toEqual([...old, ...compacted])
+})
+test('a view that opens with a folded ⟨#0⟩ is untouched', () => {
+  const v = [mk(0, 1), a('m'), u('two'), a('2'), mk(3, 4), a('m2'), u('five'), a('5')]
+  expect(liveView(v, TAG)).toEqual(v)
+})
+test("another session's folded ⟨#0⟩ marker never causes a cut", () => {
+  const v = [u('hello'), a('hi'), u('two'), a('2'), mk(0, 1, 'zzz999'), a('m'), u('three'), a('3')]
+  expect(liveView(v, TAG)).toEqual(v)
+})
+
+test('a pasted ⟨#0⟩ marker in an ordinary view is never a cut', () => {
+  const v = [u('hello'), a('hi'), u('two'), a('2'), mk(0, 1), a('m'), u('three'), a('3')]
+  expect(liveView(v, TAG)).toEqual(v)
+  expect(liveView(v, TAG, hash('something else'))).toEqual(v)
 })

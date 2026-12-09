@@ -13,7 +13,7 @@ as not the patient's own memory, folds like a memory when the patient is over bu
   fold-note.py notice SESSION --by NAME --text "..."  a message the patient sees once, hidden
 
 SESSION is the session id, or a unique prefix of it. Notes never overwrite the patient's own
-memory, never cover the current turn or ⟨#0⟩, and never cover pinned or folded turns.
+memory, never cover the current turn or ⟨#0⟩ (that one is the agent's alone), and never cover pinned or folded turns.
 Python 3, standard library only. State: ~/.local/state/claude-code-fold/<session>/
 """
 import argparse, glob, json, os, secrets, sys, time
@@ -147,7 +147,7 @@ def cmd_note(a):
     keys = t.get("turnKeys", [])
     cur = t.get("turns", 1) - 1
     if a.from_turn < 1 or a.to_turn < a.from_turn:
-        die("span must satisfy 1 <= FROM <= TO (⟨#0⟩ always stays verbatim)")
+        die("span must satisfy 1 <= FROM <= TO (a Doctor never folds ⟨#0⟩; only the agent can)")
     if a.to_turn >= cur:
         die(f"{span(a.from_turn, a.to_turn)} reaches the current turn ⟨#{cur}⟩; only past turns")
     if any(not (keys[n] if n < len(keys) else None) for n in range(a.from_turn, a.to_turn + 1)):
